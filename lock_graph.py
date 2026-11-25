@@ -258,12 +258,81 @@ def find_cycles(edges):
     return cycles
 
 
+def count_transitive_dependents(root_pid, rev_edges):
+    seen = {root_pid}
+    stack = [root_pid]
+    while stack:
+        cur = stack.pop()
+        for wpid, _ in rev_edges.get(cur, []):
+            if wpid not in seen:
+                seen.add(wpid)
+                stack.append(wpid)
+    return len(seen) - 1
+
+
+def print_interpretation(un_tasks, edges, rev_edges, roots, cycles, task_info, pid_to_task):
+    notes = []
+
+    if cycles:
+        notes.append(
+            "DEADLOCK DETECTED: {} dependency cycle(s) found; participating tasks are mutually blocked "
+            "and cannot make progress.".format(len(cycles))
+        )
+
+    total_un = len(un_tasks)
+    waiting_on_task = len(edges)
+    total_roots = sum(len(v) for v in roots.values())
+
+    root_ranked = []
+    for cat, items in roots.items():
+        for pid, comm, detail in items:
+            dep_cnt = count_transitive_dependents(pid, rev_edges)
+            if dep_cnt > 0:
+                root_ranked.append((dep_cnt, pid, comm, cat, detail))
+    root_ranked.sort(reverse=True)
+
+    if root_ranked:
+        dep_cnt, top_pid, top_comm, top_cat, top_detail = root_ranked[0]
+        notes.append(
+            "CASCADE BLOCKING: {}/{} UN task(s) are waiting on another task; top root blocker is "
+            "PID {} ({}, {}) with {} downstream waiter(s).".format(
+                waiting_on_task, total_un, top_pid, top_comm, top_cat, dep_cnt
+            )
+        )
+
+    if roots:
+        top_cat, top_items = max(roots.items(), key=lambda kv: len(kv[1]))
+        hint_map = {
+            "BLOCK_IO": "Inspect in-flight storage requests with io_trace.py.",
+            "FOLIO_WRITEBACK": "Inspect dirty/writeback I/O stalls with io_trace.py.",
+            "SUNRPC": "Inspect RPC transports and sockets with rpc_hang.py.",
+            "WQ_FLUSH": "Inspect saturated or blocked kworkers with wq_stuck.py.",
+        }
+        hint = hint_map.get(top_cat, "")
+        if not hint and top_cat.startswith("JBD2"):
+            hint = "Inspect journal commit/handle state with jbd2_show.py."
+        notes.append(
+            "PRIMARY BOTTLENECK: {} accounts for {}/{} root UN task(s).{}".format(
+                top_cat, len(top_items), total_roots, (" " + hint) if hint else ""
+            )
+        )
+    elif not cycles:
+        notes.append(
+            "NO CLEAR ROOT: {} UN task(s) found, but none matched known root blocker categories.".format(total_un)
+        )
+
+    print("\nInterpretation:")
+    for n in notes:
+        print("  * {}".format(n))
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="lock_graph",
         description="Build wait-chain / lock-dependency graph across UN tasks.",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Show all individual leaf waiters")
+    parser.add_argument("--raw", action="store_true", help="Omit human-readable interpretation")
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     args = parser.parse_args()
 
@@ -352,6 +421,9 @@ def main():
                 print("  PID {:<7} {:<16} ({})".format(pid, comm, detail))
             if not args.verbose and len(without_deps) > 8:
                 print("  ... ({} more; use -v to list all)".format(len(without_deps) - 8))
+
+    if not args.raw:
+        print_interpretation(un_tasks, edges, rev_edges, roots, cycles, task_info, pid_to_task)
 
 
 if __name__ == "__main__":
