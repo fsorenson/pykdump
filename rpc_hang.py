@@ -307,6 +307,62 @@ def format_proc_name(cl, tk):
         return "?"
 
 
+def print_interpretation(xprt_summaries):
+    notes = []
+
+    disconn = [s for s in xprt_summaries if "DISCONNECTED" in s["diag"] and (s["tasks"] > 0 or s["active_qlen"] > 0)]
+    if disconn:
+        srvs = ", ".join(sorted({s["server"] for s in disconn}))
+        notes.append(
+            "TRANSPORT DISCONNECTED ({}): {} transport(s) disconnected with pending/queued RPCs; "
+            "check network connectivity, firewall, or remote NFS/RPC server availability.".format(srvs, len(disconn))
+        )
+
+    tcp_stalls = [
+        s for s in xprt_summaries
+        if any(k in s["diag"] for k in ("ZERO_WINDOW", "RETRANS_OUT", "SK_ERR="))
+    ]
+    if tcp_stalls:
+        srvs = ", ".join(sorted({s["server"] for s in tcp_stalls}))
+        notes.append(
+            "TCP FLOW-CONTROL / RETRANSMIT STALL ({}): Socket shows ZERO_WINDOW, RETRANS_OUT, or SK_ERR; "
+            "packets are unacknowledged or peer receive window is full (network loss or overloaded server).".format(srvs)
+        )
+
+    slot_limits = [
+        s for s in xprt_summaries
+        if "SLOT_EXHAUSTION" in s["diag"] or "CWND_WAIT" in s["diag"]
+    ]
+    if slot_limits:
+        srvs = ", ".join(sorted({s["server"] for s in slot_limits}))
+        notes.append(
+            "CLIENT SLOT / CONGESTION LIMIT ({}): {} transport(s) hitting slot backlog or CWND_WAIT; "
+            "concurrent RPCs exceed transport slot capacity or server reply rate.".format(srvs, len(slot_limits))
+        )
+
+    srv_wait = [
+        s for s in xprt_summaries
+        if "WAITING_ON_SERVER" in s["diag"] or (s["max_age"] >= 5.0 and "DISCONNECTED" not in s["diag"] and not any(k in s["diag"] for k in ("ZERO_WINDOW", "RETRANS_OUT", "SK_ERR=")))
+    ]
+    if srv_wait:
+        oldest = max(s["max_age"] for s in srv_wait)
+        srvs = ", ".join(sorted({s["server"] for s in srv_wait}))
+        oldest_s = "{:.1f}s".format(oldest) if oldest >= 0 else "unknown age"
+        notes.append(
+            "SERVER-SIDE DELAY ({}): Transport socket appears healthy while RPC task(s) await server reply "
+            "(oldest {}); check server-side I/O or lock contention.".format(srvs, oldest_s)
+        )
+
+    if not notes:
+        notes.append(
+            "HEALTHY/IDLE: No disconnected transports, TCP stalls, slot exhaustion, or long-waiting RPC tasks observed."
+        )
+
+    print("\nInterpretation:")
+    for n in notes:
+        print("  * {}".format(n))
+
+
 def print_report(args):
     now_ns, pid_to_task, xprts_by_addr, tasks_by_xprt, all_tasks = collect_data()
     xprt_mounts = build_xprt_mount_map()
@@ -319,6 +375,8 @@ def print_report(args):
         len(xprts_by_addr), len(all_tasks)
     ))
 
+    xprt_summaries = []
+
     for xaddr, xprt in sorted(xprts_by_addr.items(), key=lambda kv: get_xprt_addr_str(kv[1])):
         tlist = tasks_by_xprt.get(xaddr, [])
         if args.active_only and not tlist and int(xprt.queuelen) == 0:
@@ -329,6 +387,26 @@ def print_report(args):
         srv_str = get_xprt_addr_str(xprt)
         if args.server and args.server not in srv_str:
             continue
+
+        max_age = -1.0
+        for _, tk in tlist:
+            age = task_age_sec(tk, now_ns)
+            if age is not None and age > max_age:
+                max_age = age
+        active_qlen = (
+            int(xprt.binding.qlen)
+            + int(xprt.sending.qlen)
+            + int(xprt.pending.qlen)
+            + int(xprt.backlog.qlen)
+        )
+        xprt_summaries.append({
+            "server": srv_str,
+            "diag": diag,
+            "tasks": len(tlist),
+            "queuelen": int(xprt.queuelen),
+            "active_qlen": active_qlen,
+            "max_age": max_age,
+        })
 
         print("\n[xprt 0x{:x}] server={}  diag=[{}]".format(xaddr, srv_str, diag))
         print("  state={}  slots={}/{} (max_ever={})  qlen(bind/send/pend/bklog)={}/{}/{}/{}".format(
@@ -421,6 +499,9 @@ def print_report(args):
                 xid_s,
             ))
 
+    if not args.raw:
+        print_interpretation(xprt_summaries)
+
 
 def build_arg_parser():
     p = argparse.ArgumentParser(
@@ -430,6 +511,7 @@ def build_arg_parser():
     p.add_argument("-a", "--active-only", action="store_true", help="Only show transports with active tasks/queues")
     p.add_argument("-s", "--server", help="Filter by server address/hostname substring")
     p.add_argument("-m", "--min-age", type=float, default=0.0, help="Only show RPC tasks older than N seconds")
+    p.add_argument("--raw", action="store_true", help="Omit human-readable interpretation")
     p.add_argument("--version", action="store_true", help="Show version and exit")
     return p
 
