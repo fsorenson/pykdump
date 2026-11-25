@@ -208,6 +208,80 @@ def get_loop_backing_info(disk):
         return None
 
 
+def print_interpretation(records, summary, loop_info_cache):
+    notes = []
+    stalled = [r for r in records if r["age"] >= 5.0]
+    overall_max = max(r["age"] for r in records)
+
+    if stalled:
+        stalled_buckets = defaultdict(lambda: {"count": 0, "max_age": -1e9})
+        for r in stalled:
+            b = stalled_buckets[(r["disk"], r["state"])]
+            b["count"] += 1
+            if r["age"] > b["max_age"]:
+                b["max_age"] = r["age"]
+
+        seen_loop_disks = set()
+        for (disk, state), s in sorted(stalled_buckets.items(), key=lambda kv: kv[1]["max_age"], reverse=True):
+            st_l = state.lower()
+            if "idle" in st_l:
+                notes.append(
+                    "STALLED IN QUEUE ({}, {} req(s), max_age={:.1f}s): Requests are queued in blk-mq ({}) "
+                    "and have not been dispatched to the driver (check tag exhaustion, queue quiesce, or scheduler).".format(
+                        disk, s["count"], s["max_age"], state
+                    )
+                )
+            else:
+                notes.append(
+                    "STALLED IN DRIVER/DEVICE ({}, {} req(s), max_age={:.1f}s): Requests in '{}' state are "
+                    "awaiting completion from the lower driver, storage backend, or stacked device.".format(
+                        disk, s["count"], s["max_age"], state
+                    )
+                )
+
+            if disk in loop_info_cache and disk not in seen_loop_disks:
+                seen_loop_disks.add(disk)
+                notes.append(
+                    "LOOPBACK DEPENDENCY ({}): Backed by {}; check whether the underlying filesystem or disk is also stalled.".format(
+                        disk, loop_info_cache[disk]
+                    )
+                )
+
+        barrier_cnt = sum(
+            1 for r in stalled
+            if any(flag in r["op"] for flag in ("FLUSH", "PREFLUSH", "FUA", "META"))
+        )
+        if barrier_cnt > 0:
+            notes.append(
+                "BARRIER/METADATA I/O: {}/{} stalled request(s) carry FLUSH/FUA/META flags "
+                "(typical of journal commits, fsync, or filesystem metadata writeback).".format(
+                    barrier_cnt, len(stalled)
+                )
+            )
+
+        origin_counts = defaultdict(int)
+        for r in stalled:
+            for _, _, _, origins in r["bios"]:
+                for fstype, s_id, ino, path, _ in origins:
+                    origin_counts[(fstype, s_id, path or ("ino=" + str(ino)))] += 1
+        if origin_counts:
+            (fstype, s_id, target), cnt = max(origin_counts.items(), key=lambda kv: kv[1])
+            notes.append(
+                "TOP STALLED ORIGIN: {} ({}) {} ({} bio reference(s)).".format(
+                    fstype, s_id, target, cnt
+                )
+            )
+    else:
+        notes.append(
+            "ACTIVE/TRANSIENT I/O: {} in-flight request(s), max age {:.2f}s (< 5.0s); "
+            "no long-stalled block requests observed.".format(len(records), overall_max)
+        )
+
+    print("\nInterpretation:")
+    for n in notes:
+        print("  * {}".format(n))
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="io_trace",
@@ -217,6 +291,7 @@ def main():
     parser.add_argument("-m", "--min-age", type=float, default=0.0, help="Only show requests older than N seconds")
     parser.add_argument("-s", "--summary", action="store_true", help="Show summary table only")
     parser.add_argument("-v", "--verbose", action="count", default=0, help="Show all bios per request")
+    parser.add_argument("--raw", action="store_true", help="Omit human-readable interpretation")
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     args = parser.parse_args()
 
@@ -304,6 +379,9 @@ def main():
         print("\n=== Loopback Backing Files ===")
         for dname, info in sorted(loop_info_cache.items()):
             print("  {:<10} -> {}".format(dname, info))
+
+    if not args.raw:
+        print_interpretation(records, summary, loop_info_cache)
 
     if args.summary:
         return
