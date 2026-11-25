@@ -74,6 +74,64 @@ def worker_age_sec(worker, now_ns, jiffies_val, hz):
     return None
 
 
+def print_interpretation(findings):
+    notes = []
+
+    saturated = [f for f in findings if f["inactive"] > 0]
+    saturated.sort(key=lambda f: f["inactive"], reverse=True)
+    for f in saturated[:5]:
+        extra = ""
+        if f["max_active"] == 1:
+            extra = " (ordered max_active=1)"
+        elif "MEM_RECLAIM" in f["flags"]:
+            extra = " (WQ_MEM_RECLAIM)"
+        notes.append(
+            "SATURATED WORKQUEUE ({}{}): {} item(s) waiting in inactive_works (active={}/{}); "
+            "new work cannot start until active worker(s) complete.".format(
+                f["name"], extra, f["inactive"], f["active"], f["max_active"]
+            )
+        )
+
+    blocked_workers = []
+    for f in findings:
+        for w in f["workers"]:
+            if w["age"] is not None and ((w["state"] == "UN" and w["age"] >= 5.0) or w["age"] >= 30.0):
+                blocked_workers.append((w["age"], f["name"], w))
+    blocked_workers.sort(key=lambda x: x[0], reverse=True)
+    for age, wq_name, w in blocked_workers[:5]:
+        notes.append(
+            "BLOCKED KWORKER ({}): PID {} ({}) in {} state for {:.1f}s in {}; "
+            "run 'bt {}' (or lock_graph.py) to inspect the blocker.".format(
+                wq_name, w["pid"], w["comm"], w["state"], age, w["func"], w["pid"]
+            )
+        )
+
+    draining = [f for f in findings if (f["nr_drainers"] > 0 or "DRAINING" in f["flags"] or "DESTROYING" in f["flags"]) and (f["active"] > 0 or f["inactive"] > 0)]
+    for f in draining[:5]:
+        notes.append(
+            "DRAIN/DESTROY STALL ({}): nr_drainers={}; caller(s) flushing/destroying this workqueue "
+            "are waiting for active/queued items to finish.".format(f["name"], f["nr_drainers"])
+        )
+
+    pool_stalls = [f for f in findings if f["stalled_pools"] > 0 or f["pool_queued"] > 0]
+    for f in pool_stalls[:5]:
+        notes.append(
+            "POOL CONTENTION/CPU STALL ({}): {} cpu_stall pool(s), {} item(s) on pool->worklist; "
+            "workers may be CPU-starved or hogged.".format(
+                f["name"], f["stalled_pools"], f["pool_queued"]
+            )
+        )
+
+    if not notes:
+        notes.append(
+            "NO OBVIOUS STALL: Active workqueues show no saturated inactive_works, long-blocked UN workers, or cpu_stall pools."
+        )
+
+    print("\nInterpretation:")
+    for n in notes:
+        print("  * {}".format(n))
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="wq_stuck",
@@ -81,6 +139,7 @@ def main():
     )
     parser.add_argument("-a", "--all", action="store_true", help="Show idle workqueues too")
     parser.add_argument("-w", "--wq", help="Filter by workqueue name substring")
+    parser.add_argument("--raw", action="store_true", help="Omit human-readable interpretation")
     parser.add_argument("--version", action="store_true", help="Show version and exit")
     args = parser.parse_args()
 
@@ -109,6 +168,7 @@ def main():
 
     pool_cache = {}
     shown = 0
+    findings = []
 
     for wq in wqs:
         wq_name = str(wq.name)
@@ -171,6 +231,8 @@ def main():
             continue
 
         shown += 1
+        flags_str = decode_wq_flags(wq_flags)
+        worker_rows = []
         diag = []
         if total_inactive > 0:
             diag.append("SATURATED(inactive={})".format(total_inactive))
@@ -181,7 +243,7 @@ def main():
         diag_str = "  [" + ", ".join(diag) + "]" if diag else ""
 
         print("[wq 0x{:x}] {:<24} max_active={:<4} active={:<3} inactive={:<3} flags={}{}".format(
-            int(wq), wq_name, max_active, total_active, total_inactive, decode_wq_flags(wq_flags), diag_str
+            int(wq), wq_name, max_active, total_active, total_inactive, flags_str, diag_str
         ))
 
         for pool, w in active_workers:
@@ -211,9 +273,28 @@ def main():
             age_s = "{:.2f}s".format(age) if age is not None else "-"
             cfunc = sym_name(w.current_func)
             desc = str(w.desc) if w.desc else ""
+            worker_rows.append({
+                "pid": pid,
+                "comm": comm,
+                "state": st,
+                "age": age,
+                "func": cfunc,
+            })
             print("  worker PID {:<7} {:<16} ({}) cpu={:<3} age={:<9} func={} {}".format(
                 pid, comm, st, int(pool.cpu), age_s, cfunc, ("[" + desc + "]") if desc else ""
             ))
+
+        findings.append({
+            "name": wq_name,
+            "max_active": max_active,
+            "active": total_active,
+            "inactive": total_inactive,
+            "pool_queued": total_pool_queued,
+            "stalled_pools": stalled_pools,
+            "nr_drainers": int(wq.nr_drainers),
+            "flags": flags_str,
+            "workers": worker_rows,
+        })
 
         if inactive_funcs:
             top = ", ".join("{}x{}".format(fn, cnt) for fn, cnt in inactive_funcs.most_common(5))
@@ -224,6 +305,8 @@ def main():
 
     if shown == 0:
         print("No active/queued workqueues found (use -a to show all).")
+    elif not args.raw:
+        print_interpretation(findings)
 
 
 if __name__ == "__main__":
