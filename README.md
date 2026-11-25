@@ -41,6 +41,9 @@ If `PYKDUMPPATH` includes this directory, you can invoke scripts by name (`epyth
 - **`jbd2_show.py`** — `ext4` / `jbd2` journal and transaction inspector.
   - Displays journal flags, sequence numbers, ring space, running/committing/checkpoint transactions, blocked wait-queue tasks, and an automatic `Interpretation:` diagnosis of stalls, aborts, freezes, or low journal space.
   - Options: `-v` / `--verbose` (buffer lists & locked `buffer_head`s), `-m <substr>` (filter by mount/device), `--raw` (omit interpretation)
+- **`xfs_show.py`** — XFS mount, `xlog`, `iclog`, CIL, and AIL hang inspector.
+  - Displays mounted XFS filesystems, frozen/opstate flags, `xlog` head/tail LSNs and space usage, `l_reserve_head`/`l_write_head`/`l_flush_wait` waiters, `xlog_in_core` (`iclog`) states and `ic_force_wait`/`ic_write_wait` waiters, CIL contexts/waiters, AIL (`xfsaild`) state and item breakdown, and an automatic `Interpretation:` diagnosis.
+  - Options: `-v` / `--verbose` (all iclogs, committing CIL contexts, and AIL items), `-m <substr>` (filter by mount/device), `--raw` (omit interpretation)
 - **`io_trace.py`** — End-to-end in-flight block I/O tracer.
   - Walks all in-flight `blk_mq` requests (`LinuxDump.block.get_all_requests`) and correlates each `request` → `bio` → `iomap_dio` / `buffer_head` / `folio->mapping->host` back to filesystem, inode, file path, and waiting `PID`, plus `loopN` backing files.
   - Options: `-d <disk>`, `-m <min_age_sec>`, `-s` (summary only), `-v` (expand all bios per request)
