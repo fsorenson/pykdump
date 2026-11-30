@@ -9,7 +9,7 @@ from LinuxDump.BTstack import exec_bt
 from pykdump.API import *
 from LinuxDump.KernLocks import (decode_mutex)
 import argparse
-import sorenson_lib
+from sorenson_lib import *
 
 debug_script = False
 
@@ -348,9 +348,13 @@ if __name__ == "__main__":
 
 	if len(args.rwsems) > 0:
 		for arg in args.rwsems:
-			addr = get_arg_value(arg)
+			sym_addr = sym2addr(arg)
+			print("sym_addr: {}".format(sym_addr))
+			if sym_addr == None or int(sym_addr) == 0:
+				addr = get_arg_value(arg)
+			else:
+				addr = sym_addr
 			if addr != 0:
-#				addr_is_symbol(addr)
 				display_rwsem_info(0, addr, 0, 0)
 
 # vim: sw=4 ts=4 noexpandtab
